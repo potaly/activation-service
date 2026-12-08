@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { ActivateRequest, License, ApiResponse } from '@/lib/types';
-import { codeExists, markCodeAsUsed } from '@/lib/storage-redis';
+import { codeExists, getCodeExpiryRule, markCodeAsUsed } from '@/lib/storage-redis';
 import { signData } from '@/lib/crypto';
 
 const ALLOWED_APP_IDS = ['moments_ai'];
+// 未配置有效期的码（旧码）签发永久授权
 const LICENSE_EXPIRES_AT = '2099-12-31T23:59:59Z';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export async function POST(request: NextRequest) {
   try {
@@ -65,15 +67,55 @@ export async function POST(request: NextRequest) {
 
     console.log(`[Activate] Code exists: ${code}`);
 
-    // 生成 license ID
+    // 计算到期时间：days（首次激活起 N 天）优先，其次固定到期日，都没有则永久
     const now = new Date();
+    const rule = await getCodeExpiryRule(code);
+    let expiresAt = LICENSE_EXPIRES_AT;
+    if (rule.days > 0) {
+      expiresAt = new Date(now.getTime() + rule.days * DAY_MS).toISOString();
+    } else if (rule.expiresAt) {
+      const fixed = new Date(rule.expiresAt);
+      if (isNaN(fixed.getTime())) {
+        console.error(`[Activate] Invalid expires_at for code ${code}: ${rule.expiresAt}`);
+        return NextResponse.json<ApiResponse>(
+          {
+            ok: false,
+            error: {
+              code: 'SERVER_ERROR',
+              message: '激活码有效期配置错误',
+            },
+          },
+          { status: 500 }
+        );
+      }
+      expiresAt = fixed.toISOString();
+    }
+    const isLifetime = expiresAt === LICENSE_EXPIRES_AT;
+
+    // 过期的码直接拒绝，且不消耗该码
+    if (new Date(expiresAt).getTime() <= now.getTime()) {
+      console.log(`[Activate] Code expired: ${code} (expires_at=${expiresAt})`);
+      return NextResponse.json<ApiResponse>(
+        {
+          ok: false,
+          error: {
+            code: 'CODE_EXPIRED',
+            message: '激活码已过期',
+          },
+        },
+        { status: 400 }
+      );
+    }
+    console.log(`[Activate] Expiry rule: days=${rule.days}, expires_at=${rule.expiresAt} -> ${expiresAt}`);
+
+    // 生成 license ID
     const licenseId = `LIC-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(Math.floor(Math.random() * 10000)).padStart(4, '0')}`;
 
     console.log(`[Activate] Generated license_id: ${licenseId}`);
 
     // 原子性标记激活码为已使用
     console.log(`[Activate] Attempting to mark code as used: ${code}`);
-    const marked = await markCodeAsUsed(code, device_hash, licenseId);
+    const marked = await markCodeAsUsed(code, device_hash, licenseId, expiresAt);
     
     if (!marked) {
       console.log(`[Activate] Code already used or marking failed: ${code}`);
@@ -96,10 +138,10 @@ export async function POST(request: NextRequest) {
       schema_version: 1,
       license_id: licenseId,
       app_id,
-      plan: 'lifetime',
+      plan: isLifetime ? 'lifetime' : 'trial',
       device_hash,
       issued_at: now.toISOString(),
-      expires_at: LICENSE_EXPIRES_AT,
+      expires_at: expiresAt,
       features: {
         moments_interact: true,
         ai_settings: true,

@@ -6,6 +6,11 @@
  * - Key: `code:{activation_code}:device` -> Value: device_hash
  * - Key: `code:{activation_code}:license` -> Value: license_id
  * - Key: `code:{activation_code}:used_at` -> Value: ISO timestamp
+ * - Key: `code:{activation_code}:days` -> Value: 有效天数（自首次激活起算，可选）
+ * - Key: `code:{activation_code}:expires_at` -> Value: 固定到期时间 ISO（可选，days 优先）
+ * - Key: `code:{activation_code}:license_expires_at` -> Value: 激活时签发的到期时间
+ *
+ * 未设置 days / expires_at 的码视为永久（兼容旧码）。
  * 
  * All activation codes must be pre-populated in Redis before use.
  */
@@ -49,43 +54,65 @@ export async function isCodeUsed(code: string): Promise<boolean> {
 }
 
 /**
+ * Read the expiry rule of an activation code.
+ * days > 0 takes precedence over expiresAt; both empty means lifetime.
+ */
+export async function getCodeExpiryRule(code: string): Promise<{
+  days: number;
+  expiresAt: string | null;
+}> {
+  const [days, expiresAt] = await Promise.all([
+    redis.get<number | string>(`code:${code}:days`),
+    redis.get<string>(`code:${code}:expires_at`),
+  ]);
+  const n = Number(days);
+  return {
+    days: Number.isFinite(n) && n > 0 ? Math.floor(n) : 0,
+    expiresAt: expiresAt ? String(expiresAt) : null,
+  };
+}
+
+/**
  * Atomically mark an activation code as used
- * Uses GET + SET with conditional check to ensure atomicity
+ * Uses GETSET so two concurrent requests cannot both see the code as unused
  * Returns true if successfully marked, false if already used or not found
  */
 export async function markCodeAsUsed(
   code: string,
   deviceHash: string,
-  licenseId: string
+  licenseId: string,
+  licenseExpiresAt?: string
 ): Promise<boolean> {
   try {
     console.log(`[Redis] Attempting to mark code as used: ${code}`);
     
-    // Get current value
-    const currentValue = await redis.get<number>(`code:${code}`);
+    // Atomically set to 1 and get the previous value
+    const previousValue = await redis.getset<number>(`code:${code}`, 1);
     
-    // Check if code exists
-    if (currentValue === null) {
+    // Code did not exist: GETSET just created it, remove it again
+    if (previousValue === null) {
+      await redis.del(`code:${code}`);
       console.log(`[Redis] Code not found: ${code}`);
       return false;
     }
     
-    // Check if already used
-    if (currentValue === 1) {
+    // Already used (value stays 1)
+    if (Number(previousValue) === 1) {
       console.log(`[Redis] Code already used: ${code}`);
       return false;
     }
     
-    // Mark as used (set to 1)
-    await redis.set(`code:${code}`, 1);
-    
     // Store additional metadata
     const now = new Date().toISOString();
-    await Promise.all([
+    const writes: Promise<unknown>[] = [
       redis.set(`code:${code}:device`, deviceHash),
       redis.set(`code:${code}:license`, licenseId),
       redis.set(`code:${code}:used_at`, now),
-    ]);
+    ];
+    if (licenseExpiresAt) {
+      writes.push(redis.set(`code:${code}:license_expires_at`, licenseExpiresAt));
+    }
+    await Promise.all(writes);
     
     console.log(`[Redis] Successfully marked code as used: ${code}`);
     return true;
@@ -147,11 +174,7 @@ export async function getStats(): Promise<{
     const keys = await redis.keys('code:*');
     
     // Filter out metadata keys (only count main code keys)
-    const codeKeys = keys.filter(key => 
-      !key.endsWith(':device') && 
-      !key.endsWith(':license') && 
-      !key.endsWith(':used_at')
-    );
+    const codeKeys = keys.filter(key => key.split(':').length === 2);
     
     const total = codeKeys.length;
     
